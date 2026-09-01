@@ -101,11 +101,9 @@ jobs:
 
       - name: Install tools
         run: |
-          for TAP in aws/tap hashicorp/tap; do
-            if brew tap | grep -qx "$TAP"; then
-              brew untap --force "$TAP"
-            fi
-          done
+          if brew tap | grep -qx 'aws/tap'; then
+            brew untap aws/tap
+          fi
           brew install librsvg shellcheck swift-format yamllint
 
       - name: Verify
@@ -288,7 +286,7 @@ jobs:
               --base main \
               --head "$BRANCH" \
               --title "$CASK_TOKEN $VERSION" \
-              --body "v$VERSION"
+              --body ""
           fi
 
       - name: Cleanup
