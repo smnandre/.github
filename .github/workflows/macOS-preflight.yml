@@ -1,0 +1,191 @@
+name: macOS Preflight
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: false
+        default: macos-26
+      app_name:
+        type: string
+        required: true
+      binary_name:
+        type: string
+        required: true
+      bundle_id:
+        type: string
+        required: true
+      app_path:
+        type: string
+        required: true
+      dmg_directory:
+        type: string
+        required: true
+      version_file:
+        type: string
+        required: true
+    secrets:
+      APPLE_DEVELOPER_ID_P12:
+        required: true
+      APPLE_DEVELOPER_ID_PASSWORD:
+        required: true
+      APPLE_ID:
+        required: true
+      APPLE_NOTARIZATION_PASSWORD:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      HOMEBREW_TAP_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ${{ inputs.runner }}
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      APP_NAME: ${{ inputs.app_name }}
+      APP_PATH: ${{ inputs.app_path }}
+      BINARY_NAME: ${{ inputs.binary_name }}
+      BUNDLE_ID: ${{ inputs.bundle_id }}
+      DMG_DIRECTORY: ${{ inputs.dmg_directory }}
+      VERSION: ${{ inputs.version }}
+      VERSION_FILE: ${{ inputs.version_file }}
+
+    steps:
+      - name: Check secrets
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_NOTARIZATION_PASSWORD: ${{ secrets.APPLE_NOTARIZATION_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          MISSING=0
+          for SECRET in APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_PASSWORD APPLE_ID APPLE_NOTARIZATION_PASSWORD APPLE_TEAM_ID HOMEBREW_TAP_TOKEN; do
+            if [ -z "${!SECRET}" ]; then
+              echo "::error::Secret $SECRET is missing"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -eq 1 ]; then exit 1; fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90
+        with:
+          xcode-version: latest-stable
+
+      - name: Validate version
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must use stable X.Y.Z format"
+            exit 1
+          fi
+          CONFIG_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :Version' "$VERSION_FILE")
+          if [ "$VERSION" != "$CONFIG_VERSION" ]; then
+            echo "::error::Requested version $VERSION does not match $VERSION_FILE $CONFIG_VERSION"
+            exit 1
+          fi
+
+      - name: Install tools
+        run: |
+          if brew tap | grep -qx 'aws/tap'; then
+            brew untap aws/tap
+          fi
+          brew install librsvg shellcheck swift-format yamllint
+
+      - name: Verify
+        run: make verify
+
+      - name: Import certificate
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/preflight.keychain"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          P12_PATH="$RUNNER_TEMP/certificate.p12"
+          echo "$APPLE_DEVELOPER_ID_P12" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_DEVELOPER_ID_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application.*\)".*/\1/p' | sed -n '1p')
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No Developer ID Application identity found"
+            exit 1
+          fi
+          if [[ "$IDENTITY" != *"(${APPLE_TEAM_ID})" ]]; then
+            echo "::error::Certificate identity does not belong to Team ID ${APPLE_TEAM_ID}"
+            exit 1
+          fi
+          echo "APP_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          rm -f "$P12_PATH"
+
+      - name: Build app
+        run: make release-app VERSION="$VERSION" APP_IDENTITY="$APP_IDENTITY"
+
+      - name: Verify app
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          INFO="$APP_PATH/Contents/Info.plist"
+          file "$APP_PATH/Contents/MacOS/$BINARY_NAME" | grep 'arm64'
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$INFO")" = "$VERSION"
+          test "$(plutil -extract CFBundleIdentifier raw -o - "$INFO")" = "$BUNDLE_ID"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign --display --verbose=4 "$APP_PATH" 2>&1 | grep 'Authority=Developer ID Application:'
+          codesign --display --verbose=4 "$APP_PATH" 2>&1 | grep "TeamIdentifier=${APPLE_TEAM_ID}"
+
+      - name: Build DMG
+        run: |
+          set -euo pipefail
+          make release-dmg VERSION="$VERSION"
+          DMG="$DMG_DIRECTORY/$APP_NAME-$VERSION.dmg"
+          codesign --force --timestamp --sign "$APP_IDENTITY" "$DMG"
+          codesign --verify --verbose=2 "$DMG"
+          hdiutil verify "$DMG"
+
+      - name: Check notarization
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_NOTARIZATION_PASSWORD: ${{ secrets.APPLE_NOTARIZATION_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          xcrun notarytool history \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_NOTARIZATION_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --output-format json > /dev/null
+
+      - name: Check tap access
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api user --jq '.login')" = "smnandre"
+          test "$(gh api repos/smnandre/homebrew-tap --jq '.full_name')" = "smnandre/homebrew-tap"
+          gh pr list --repo smnandre/homebrew-tap --limit 1 > /dev/null
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          if [ -f "$RUNNER_TEMP/preflight.keychain" ]; then
+            security delete-keychain "$RUNNER_TEMP/preflight.keychain"
+          fi
