@@ -99,9 +99,11 @@ jobs:
 
       - name: Install tools
         run: |
-          if brew tap | grep -qx 'aws/tap'; then
-            brew untap aws/tap
-          fi
+          for TAP in aws/tap hashicorp/tap; do
+            if brew tap | grep -qx "$TAP"; then
+              brew untap "$TAP"
+            fi
+          done
           brew install librsvg shellcheck swift-format yamllint
 
       - name: Verify
