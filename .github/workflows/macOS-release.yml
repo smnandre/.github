@@ -103,7 +103,7 @@ jobs:
         run: |
           for TAP in aws/tap hashicorp/tap; do
             if brew tap | grep -qx "$TAP"; then
-              brew untap "$TAP"
+              brew untap --force "$TAP"
             fi
           done
           brew install librsvg shellcheck swift-format yamllint
