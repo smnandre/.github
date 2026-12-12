@@ -11,14 +11,24 @@ on:
         type: string
         required: false
         default: ''
+      dependencies:
+        description: "'high' resolves the newest versions composer.json allows, 'low' the oldest."
+        type: string
+        required: false
+        default: 'high'
       phpunit-args:
         type: string
         required: false
         default: '--colors=never'
+      codecov:
+        description: "Upload the coverage report to Codecov. Pass the token with 'secrets: inherit'."
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   tests:
-    name: "Tests (PHP ${{ inputs.php-version }})"
+    name: "Tests (PHP ${{ inputs.php-version }}, ${{ inputs.dependencies }})"
     runs-on: ubuntu-latest
 
     steps:
@@ -33,15 +43,11 @@ jobs:
           extensions: ${{ inputs.php-extensions }}
           tools: composer
 
-      - name: "Cache Composer dependencies"
-        uses: actions/cache@v6
+      - name: "Composer install (${{ inputs.dependencies }})"
+        uses: ramsey/composer-install@v4
         with:
-          path: ~/.composer/cache
-          key: composer-${{ runner.os }}-${{ hashFiles('**/composer.lock') }}
-          restore-keys: composer-${{ runner.os }}-
-
-      - name: "Composer install"
-        run: composer install --no-interaction --prefer-dist --no-progress
+          dependency-versions: ${{ inputs.dependencies == 'low' && 'lowest' || 'highest' }}
+          composer-options: --prefer-dist
 
       - name: "Run PHPUnit"
         run: |
@@ -51,4 +57,11 @@ jobs:
             BIN=phpunit
           fi
           $BIN --version
-          $BIN ${{ inputs.phpunit-args }}
+          $BIN ${{ inputs.phpunit-args }}${{ inputs.codecov && ' --coverage-clover coverage.xml' || '' }}
+
+      - name: "Upload coverage to Codecov"
+        if: inputs.codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage.xml
+          token: ${{ secrets.CODECOV_TOKEN }}
